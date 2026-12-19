@@ -1,0 +1,26 @@
+name: jusnity-identity-dedupe-oracle-lab
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_board
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: lab_pg_root_demo_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_board"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://board_app:board_app_demo_pass@db:5432/lab_board
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${LAB_PORT:-49260}:8000"
