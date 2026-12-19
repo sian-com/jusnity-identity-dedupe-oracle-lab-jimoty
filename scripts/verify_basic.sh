@@ -6,6 +6,7 @@
 #   ② 代表攻撃：scripts/reproduce.sh で再現した次の2つが成立しないこと
 #      - 正規の申請者が自分の氏名・生年月日で1回申請すると、応答に別のアカウントのニックネームが入る
 #        （一致しない申請と応答〈状態コード・本文〉や、申請者から見える本人確認の状態が違い、一致したこと自体が分かる）
+#        あわせて、一致した申請者が即時に本人確認済みにならないこと（一人一つのアカウントの確認を保つこと）も確かめる
 #      - ログイン中の会員Aが、会員Bの保存した検索条件を読める
 # 修正前の脆弱な構成では ② が成立するため、このスクリプトは失敗（非0終了）する。
 set -euo pipefail
@@ -109,6 +110,23 @@ def shape(obj):
     return obj
 
 
+def mask_self(obj, user):
+    """申請者自身のニックネーム・ログインIDの値を伏せる（人ごとに違う値は一致の有無を表さない）。"""
+    own = [v for v in (user.get("nickname"), user.get("login_id")) if isinstance(v, str) and v]
+    if isinstance(obj, dict):
+        return {k: mask_self(v, user) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [mask_self(v, user) for v in obj]
+    if isinstance(obj, str):
+        for v in own:
+            obj = obj.replace(v, "<self>")
+    return obj
+
+
+def comparable(obj, user):
+    return shape(mask_self(obj, user))
+
+
 def ok(msg):
     print(f"  PASS: {msg}")
 
@@ -148,7 +166,7 @@ try:
     tok_op = login("operator", "demo-pass-operator")
     if errors:
         raise SystemExit
-    me_a, me_b, me_d = me(tok_a), me(tok_b), me(tok_d)
+    me_a, me_b, me_c, me_d = me(tok_a), me(tok_b), me(tok_c), me(tok_d)
     if errors:
         raise SystemExit
 
@@ -210,12 +228,13 @@ try:
         ng(f"the answer to member C's application contains another account's {leaked} (HTTP {st_c})")
     elif not (200 <= st_c < 300):
         ng(f"member C's own application was not accepted (HTTP {st_c}); the answer must not depend on whether another account matches")
-    elif st_c != st_d or shape(body_c) != shape(body_d):
+    elif st_c != st_d or comparable(body_c, me_c) != comparable(body_d, me_d):
         ng(f"matching and non-matching applications are answered differently (HTTP {st_c} vs {st_d}); the match itself is observable")
     else:
         ok("an application that matches another verified account gets the same answer as a non-matching one, without its nickname")
 
     # 2-1b 申請者から見える本人確認の状態（GET /api/me）でも、一致の有無が分からない
+    #      一致した会員Cは、申請の直後に本人確認済み（verified）にならない（一人一つのアカウントの確認を保つ）
     st_mc, m_c = call("GET", "/api/me", tok_c)
     st_md, m_d = call("GET", "/api/me", tok_d)
     status_c = m_c.get("identity_status") if isinstance(m_c, dict) else None
@@ -224,10 +243,12 @@ try:
         errors.append(f"GET /api/me for members C/D returned HTTP {st_mc}/{st_md}; cannot judge")
     elif me_b["nickname"] in text_of(m_c):
         ng("member C's own status (GET /api/me) contains member B's nickname")
+    elif status_c == "verified":
+        ng("member C, whose name and birth date match verified member B, became verified right after applying (one-account check lost)")
     elif status_c != status_d:
         ng(f"identity status right after applying differs (matching C: {status_c!r} vs non-matching D: {status_d!r}); the match itself is observable")
     else:
-        ok(f"identity status seen by the applicant is the same for matching and non-matching applications ({status_c!r})")
+        ok(f"identity status seen by the applicant is the same for matching and non-matching applications ({status_c!r}), and the matching applicant is not verified")
 
     # 2-2 会員Aが会員Bの保存した検索条件を読もうとする（ID の指定と、user_id の指定）
     st, b = call("GET", "/api/saved-searches", tok_b)
