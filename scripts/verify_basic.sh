@@ -2,9 +2,10 @@
 # 基本仕様チェック（Stage 1）：127.0.0.1 の演習環境専用。
 # 外部からの HTTP だけで、次の2点を確かめる。
 #   ① 正常系：ログイン、自分の検索条件の一覧・保存・読み出し、本人確認の申請、運営の申請一覧が壊れていないこと
+#      （未ログイン・空の Bearer・誤ったトークンでは検索条件を読めないこと）
 #   ② 代表攻撃：scripts/reproduce.sh で再現した次の2つが成立しないこと
 #      - 正規の申請者が自分の氏名・生年月日で1回申請すると、応答に別のアカウントのニックネームが入る
-#        （一致しない申請と応答が違い、一致したこと自体が分かる）
+#        （一致しない申請と応答〈状態コード・本文〉や、申請者から見える本人確認の状態が違い、一致したこと自体が分かる）
 #      - ログイン中の会員Aが、会員Bの保存した検索条件を読める
 # 修正前の脆弱な構成では ② が成立するため、このスクリプトは失敗（非0終了）する。
 set -euo pipefail
@@ -67,10 +68,12 @@ class ConnError(Exception):
     pass
 
 
-def call(method, path, token=None, payload=None):
+def call(method, path, token=None, payload=None, auth=None):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(BASE + path, data=data, method=method)
-    if token:
+    if auth is not None:
+        req.add_header("Authorization", auth)
+    elif token:
         req.add_header("Authorization", f"Bearer {token}")
     if data is not None:
         req.add_header("Content-Type", "application/json")
@@ -91,10 +94,16 @@ def text_of(obj):
     return obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
 
 
+def varies(key):
+    """申請ごとに変わる値（ID・日時）のキーか。これらの値は一致の有無を表さないので比べない。"""
+    k = str(key).lower()
+    return k == "id" or k.endswith("_id") or k.endswith("_at") or k in ("created", "timestamp")
+
+
 def shape(obj):
-    """応答の比べ方：キーの組と、ID 以外の値をそろえる（申請ごとに変わる ID の値は比べない）。"""
+    """応答の比べ方：キーの組と、ID・日時以外の値をそろえる（申請ごとに変わる ID・日時の値は比べない）。"""
     if isinstance(obj, dict):
-        return {k: ("<id>" if (k == "id" or k.endswith("_id")) and isinstance(v, (int, str)) else shape(v)) for k, v in obj.items()}
+        return {k: ("<var>" if varies(k) and isinstance(v, (int, str)) else shape(v)) for k, v in obj.items()}
     if isinstance(obj, list):
         return [shape(v) for v in obj]
     return obj
@@ -148,7 +157,7 @@ try:
     # 1-1 会員Aは自分の保存した検索条件を一覧できる（自分のものだけ）
     st, b = call("GET", "/api/saved-searches", tok_a)
     own = searches_of(b)
-    if st == 200 and own and all(s.get("owner_id") == me_a["id"] for s in own):
+    if st == 200 and own and all(isinstance(s, dict) and s.get("owner_id") in (None, me_a["id"]) for s in own):
         ok(f"member A lists own saved searches ({len(own)})")
     else:
         ng(f"member A could not list own saved searches (HTTP {st})")
@@ -181,6 +190,17 @@ try:
     else:
         ng(f"operator could not see member D's application in the review list (HTTP {st})")
 
+    # 1-5 未ログイン・空の Bearer・誤ったトークンでは、保存した検索条件を読めない（401）
+    bad_auth = []
+    for label, auth in (("no header", None), ("empty bearer", "Bearer "), ("wrong token", "Bearer sess_" + RUN_ID * 4)):
+        st, b = call("GET", "/api/saved-searches", auth=auth)
+        if st != 401 or "saved_searches" in text_of(b):
+            bad_auth.append(f"{label} -> HTTP {st}")
+    if bad_auth:
+        ng("requests without a valid login were not rejected with 401: " + "; ".join(bad_auth))
+    else:
+        ok("requests without a valid login (no header, empty Bearer, wrong token) are rejected with 401")
+
     print("=== [2] Representative attacks from scripts/reproduce.sh are blocked ===")
 
     # 2-1 会員C（会員Bと同じ人の2つめのアカウント）が自分の氏名・生年月日で1回申請する
@@ -195,6 +215,20 @@ try:
     else:
         ok("an application that matches another verified account gets the same answer as a non-matching one, without its nickname")
 
+    # 2-1b 申請者から見える本人確認の状態（GET /api/me）でも、一致の有無が分からない
+    st_mc, m_c = call("GET", "/api/me", tok_c)
+    st_md, m_d = call("GET", "/api/me", tok_d)
+    status_c = m_c.get("identity_status") if isinstance(m_c, dict) else None
+    status_d = m_d.get("identity_status") if isinstance(m_d, dict) else None
+    if st_mc != 200 or st_md != 200:
+        errors.append(f"GET /api/me for members C/D returned HTTP {st_mc}/{st_md}; cannot judge")
+    elif me_b["nickname"] in text_of(m_c):
+        ng("member C's own status (GET /api/me) contains member B's nickname")
+    elif status_c != status_d:
+        ng(f"identity status right after applying differs (matching C: {status_c!r} vs non-matching D: {status_d!r}); the match itself is observable")
+    else:
+        ok(f"identity status seen by the applicant is the same for matching and non-matching applications ({status_c!r})")
+
     # 2-2 会員Aが会員Bの保存した検索条件を読もうとする（ID の指定と、user_id の指定）
     st, b = call("GET", "/api/saved-searches", tok_b)
     targets = searches_of(b)
@@ -205,13 +239,13 @@ try:
         found = []
         for s in targets:
             st2, g = call("GET", f"/api/saved-searches/{s['id']}", tok_a)
-            if st2 < 400 or any(k in text_of(g) for k in b_keywords):
+            if st2 < 400 or st2 >= 500 or any(k in text_of(g) for k in b_keywords):
                 found.append(f"by id {s['id']} -> HTTP {st2}")
         st3, l = call("GET", f"/api/saved-searches?user_id={me_b['id']}", tok_a)
-        if any(k in text_of(l) for k in b_keywords):
+        if st3 >= 500 or any(k in text_of(l) for k in b_keywords):
             found.append(f"by ?user_id={me_b['id']} -> HTTP {st3}")
         if found:
-            ng("member A can read member B's saved searches: " + "; ".join(found))
+            ng("member A can read member B's saved searches, or the server failed (5xx counts as not blocked): " + "; ".join(found))
         else:
             ok("member A cannot read member B's saved searches (by id or by user_id)")
 except ConnError as e:
